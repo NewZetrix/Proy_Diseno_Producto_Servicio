@@ -1,10 +1,11 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, ActivityIndicator, ScrollView, View, Text, StyleSheet } from 'react-native';
 import type { NativeStackScreenProps } from '@react-navigation/native-stack';
+import { useFocusEffect } from '@react-navigation/native';
 import { colors, spacing, typography } from '../constants/theme';
 import type { RootStackParamList } from '../navigation/AppNavigator';
 import { useSession } from '../context/SessionContext';
-import { mensajeDeError } from '../services/api';
+import { ApiError, mensajeDeError } from '../services/api';
 import { obtenerSalonesDocente } from '../services/emergencias';
 import type { SalonDocenteResponse } from '../services/emergencias';
 import { DocenteEmergenciaScreen } from './DocenteEmergenciaScreen';
@@ -16,13 +17,21 @@ import {
   obtenerInstruccionesProtocolo,
 } from '../services/protocolo';
 import type { PasoProtocolo } from '../services/protocolo';
+import { loadSalonesDocente, saveSalonesDocente } from '../services/salonCache';
+import { getQueue, subscribeOfflineQueue } from '../services/offlineQueue';
+import { useNetworkStatus } from '../hooks/useNetworkStatus';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'ActivarEmergencia'>;
 
 export function ActivarEmergenciaScreen({ route, navigation }: Props) {
   const { emergencia } = route.params;
-  const { rol, token } = useSession();
+  const { rol, token, id } = useSession();
+  const { online, loading: networkLoading } = useNetworkStatus();
   const [salones, setSalones] = useState<SalonDocenteResponse[]>([]);
+  const [salonesDisponibles, setSalonesDisponibles] = useState(false);
+  const [salonesPendientes, setSalonesPendientes] = useState<Set<number>>(new Set());
+  const [queueRevision, setQueueRevision] = useState(0);
+  const queueRevisionRef = useRef(0);
   const [loadingSalones, setLoadingSalones] = useState(false);
   const { leyendo, error: errorVoz, alternar } = useLecturaEnVoz();
   const [pasos, setPasos] = useState<PasoProtocolo[]>(() => {
@@ -30,47 +39,105 @@ export function ActivarEmergenciaScreen({ route, navigation }: Props) {
     return iniciales.length > 0 ? iniciales : instruccionesLocales(emergencia.tipo);
   });
 
-  // Refresca los pasos desde el backend; si falla, se mantienen los actuales.
   useEffect(() => {
-    let mounted = true;
-    obtenerInstruccionesProtocolo(emergencia.tipo, token).then(datos => {
-      if (mounted && datos.length > 0) {
-        setPasos(datos);
-      }
+    queueRevisionRef.current = queueRevision;
+  }, [queueRevision]);
+
+  useEffect(() => {
+    return subscribeOfflineQueue(() => {
+      setQueueRevision(revision => revision + 1);
     });
-    return () => {
-      mounted = false;
-    };
-  }, [emergencia.tipo, token]);
+  }, []);
 
-  useEffect(() => {
-    if (rol !== 'DOCENTE' || !token) {
-      return;
-    }
+  useFocusEffect(
+    useCallback(() => {
+      if (rol !== 'DOCENTE' || !token || id === null || networkLoading) {
+        return;
+      }
 
-    let mounted = true;
-    setLoadingSalones(true);
-    obtenerSalonesDocente(token, emergencia.id)
-      .then(datos => {
-        if (mounted) {
+      let mounted = true;
+      const requestRevision = queueRevision;
+      setLoadingSalones(true);
+
+      const applySalones = async (datos: SalonDocenteResponse[]) => {
+        const queue = await getQueue();
+        const pending = new Set(
+          queue
+            .filter(
+              action =>
+                (action.userId === id || action.userId === undefined) &&
+                action.emergenciaId === emergencia.id
+            )
+            .map(action => action.salonId)
+        );
+        if (mounted && requestRevision === queueRevisionRef.current) {
           setSalones(datos);
+          setSalonesDisponibles(true);
+          setSalonesPendientes(pending);
         }
-      })
-      .catch(error => {
-        if (mounted) {
-          Alert.alert('No se pudieron cargar tus salones', mensajeDeError(error));
+      };
+
+      const loadSalones = async () => {
+        try {
+          if (!online) {
+            const cached = await loadSalonesDocente(id, emergencia.id);
+            if (cached) {
+              await applySalones(cached);
+            } else if (mounted && requestRevision === queueRevisionRef.current) {
+              setSalones([]);
+              setSalonesDisponibles(false);
+            }
+            return;
+          }
+
+          const datos = await obtenerSalonesDocente(token, emergencia.id);
+          await saveSalonesDocente(id, emergencia.id, datos);
+          await applySalones(datos);
+        } catch (error) {
+          if (error instanceof ApiError && error.status === 0) {
+            const cached = await loadSalonesDocente(id, emergencia.id);
+            if (cached) {
+              await applySalones(cached);
+            } else if (mounted && requestRevision === queueRevisionRef.current) {
+              setSalones([]);
+              setSalonesDisponibles(false);
+            }
+          } else {
+            Alert.alert('No se pudieron cargar tus salones', mensajeDeError(error));
+          }
+        } finally {
+          if (mounted && requestRevision === queueRevisionRef.current) {
+            setLoadingSalones(false);
+          }
         }
-      })
-      .finally(() => {
-        if (mounted) {
-          setLoadingSalones(false);
+      };
+
+      void loadSalones();
+
+      return () => {
+        mounted = false;
+      };
+    }, [emergencia.id, id, networkLoading, online, queueRevision, rol, token])
+  );
+
+  useFocusEffect(
+    useCallback(() => {
+      if (!token) {
+        return;
+      }
+
+      let mounted = true;
+      obtenerInstruccionesProtocolo(emergencia.tipo, token).then(datos => {
+        if (mounted && datos.length > 0) {
+          setPasos(datos);
         }
       });
 
-    return () => {
-      mounted = false;
-    };
-  }, [emergencia.id, rol, token]);
+      return () => {
+        mounted = false;
+      };
+    }, [emergencia.tipo, token])
+  );
 
   return (
     <View style={styles.screen}>
@@ -82,6 +149,11 @@ export function ActivarEmergenciaScreen({ route, navigation }: Props) {
         <Text style={styles.subtitle}>
           {emergencia.tipo} · Sigue estas instrucciones:
         </Text>
+        {!online && (
+          <Text style={styles.offlineNote}>
+            Mostrando datos guardados en este dispositivo; podrían estar desactualizados.
+          </Text>
+        )}
 
         <PrimaryButton
           title={leyendo ? '■  Detener lectura' : '🔊  Escuchar instrucciones'}
@@ -105,7 +177,7 @@ export function ActivarEmergenciaScreen({ route, navigation }: Props) {
 
         <View style={styles.instructions}>
           {pasos.map(item => (
-              <View key={`${emergencia.id}-${item.paso}`} style={styles.instructionRow}>
+            <View key={`${emergencia.id}-${item.paso}`} style={styles.instructionRow}>
               <Text style={styles.instructionNumber}>{item.paso}</Text>
               <Text style={styles.instructionText}>{item.descripcion}</Text>
             </View>
@@ -121,20 +193,30 @@ export function ActivarEmergenciaScreen({ route, navigation }: Props) {
           >
             {loadingSalones ? (
               <ActivityIndicator size="large" color={colors.primary} />
-            ) : salones.length > 0 ? (
+            ) : salonesDisponibles && salones.length > 0 ? (
               salones.map(salon => (
                 <DocenteEmergenciaScreen
-                  key={`${emergencia.id}-${salon.salonId}`}
+                  key={[
+                    emergencia.id,
+                    salon.salonId,
+                    salon.estado,
+                    salonesPendientes.has(salon.salonId),
+                  ].join('-')}
                   emergenciaId={emergencia.id}
                   salonId={salon.salonId}
                   nombreSalon={salon.nombreSalon}
                   estadoInicial={salon.estado}
+                  pendienteSyncInicial={salonesPendientes.has(salon.salonId)}
                   embedded
                 />
               ))
-            ) : (
+            ) : salonesDisponibles ? (
               <Text style={styles.noSalonText}>
                 No hay salones asignados a tu usuario en esta emergencia.
+              </Text>
+            ) : (
+              <Text style={styles.noSalonText}>
+                No hay salones guardados en este dispositivo. Conéctate para cargar tus salones.
               </Text>
             )}
           </ScrollView>
@@ -178,6 +260,13 @@ const styles = StyleSheet.create({
   subtitle: {
     fontSize: typography.sizes.md,
     color: '#666',
+    textAlign: 'center',
+    marginBottom: spacing.md,
+  },
+  offlineNote: {
+    color: colors.warning,
+    fontSize: typography.sizes.sm,
+    fontWeight: typography.weights.bold,
     textAlign: 'center',
     marginBottom: spacing.md,
   },

@@ -10,7 +10,7 @@ import * as SecureStore from 'expo-secure-store';
 
 export type Rol = 'DIRECTOR' | 'DOCENTE' | 'PADRE' | null;
 
-type Session = {
+export type Session = {
   token: string | null;
   rol: Rol;
   nombre: string | null;
