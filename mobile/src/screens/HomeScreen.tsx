@@ -6,9 +6,16 @@ import { PrimaryButton } from '../components/PrimaryButton';
 import { colors, spacing, typography } from '../constants/theme';
 import { useSession } from '../context/SessionContext';
 import { ApiError, mensajeDeError } from '../services/api';
-import { activarEmergencia, obtenerEmergenciaActiva } from '../services/emergencias';
+import { activarEmergencia, obtenerEmergenciaActiva, obtenerSalonesDocente } from '../services/emergencias';
 import type { EmergenciaResponse } from '../services/emergencias';
 import type { RootStackParamList } from '../navigation/AppNavigator';
+import {
+  saveEmergenciaActiva,
+  loadEmergenciaActiva,
+  clearEmergenciaActiva,
+} from '../services/emergenciaCache';
+import { saveSalonesDocente } from '../services/salonCache';
+import { useNetworkStatus } from '../hooks/useNetworkStatus';
 
 type Props = NativeStackScreenProps<RootStackParamList, 'Home'>;
 
@@ -21,7 +28,8 @@ const TIPOS: { id: TipoEmergenciaUi; label: string }[] = [
 ];
 
 export function HomeScreen({ navigation }: Props) {
-  const { nombre, rol, token, clearSession } = useSession();
+  const { nombre, rol, token, id, clearSession } = useSession();
+  const { online, loading: networkLoading } = useNetworkStatus();
   const [emergenciaActiva, setEmergenciaActiva] = useState<EmergenciaResponse | null>(null);
   const [checkingEmergency, setCheckingEmergency] = useState(true);
   const [activating, setActivating] = useState(false);
@@ -29,7 +37,7 @@ export function HomeScreen({ navigation }: Props) {
 
   useFocusEffect(
     useCallback(() => {
-      if ((rol !== 'DOCENTE' && rol !== 'DIRECTOR') || !token) {
+      if ((rol !== 'DOCENTE' && rol !== 'DIRECTOR') || !token || id === null) {
         setCheckingEmergency(false);
         setEmergenciaActiva(null);
         return;
@@ -37,29 +45,65 @@ export function HomeScreen({ navigation }: Props) {
 
       let mounted = true;
       setCheckingEmergency(true);
-      obtenerEmergenciaActiva(token)
-        .then(emergencia => {
-          if (mounted) {
-            setEmergenciaActiva(emergencia);
+
+      if (networkLoading) {
+        return () => {
+          mounted = false;
+        };
+      }
+
+      const loadEmergency = async () => {
+        try {
+          if (!online) {
+            setEmergenciaActiva(await loadEmergenciaActiva());
+            return;
           }
-        })
-        .catch(error => {
+
+          const emergencia = await obtenerEmergenciaActiva(token);
+          await saveEmergenciaActiva(emergencia);
+
+          if (rol === 'DOCENTE') {
+            try {
+              const salones = await obtenerSalonesDocente(token, emergencia.id);
+              await saveSalonesDocente(id, emergencia.id, salones);
+            } catch (error) {
+              if (!(error instanceof ApiError && error.status === 0)) {
+                Alert.alert('No se pudieron guardar tus salones', mensajeDeError(error));
+              }
+            }
+          }
+
           if (!mounted) return;
-          setEmergenciaActiva(null);
-          if (!(error instanceof ApiError) || error.status !== 404) {
-            Alert.alert('No se pudo consultar la emergencia activa', mensajeDeError(error));
+          setEmergenciaActiva(emergencia);
+        } catch (error) {
+          if (!mounted) return;
+
+          if (error instanceof ApiError && error.status === 404) {
+            await clearEmergenciaActiva();
+            setEmergenciaActiva(null);
+            return;
           }
-        })
-        .finally(() => {
-          if (mounted) {
-            setCheckingEmergency(false);
+
+          const cached = await loadEmergenciaActiva();
+          setEmergenciaActiva(cached);
+          if (error instanceof ApiError && error.status === 0) {
+            return;
           }
-        });
+          Alert.alert(
+            'No se pudo consultar la emergencia activa',
+            mensajeDeError(error)
+          );
+        } finally {
+          if (mounted) setCheckingEmergency(false);
+        }
+      };
+
+      void loadEmergency();
 
       return () => {
         mounted = false;
       };
-    }, [rol, token])
+    }, [id, networkLoading, online, rol, token])
   );
 
   function solicitarConfirmacion() {
@@ -74,6 +118,14 @@ export function HomeScreen({ navigation }: Props) {
   }
 
   async function confirmarActivacion() {
+    if (!online) {
+      Alert.alert(
+        'Sin conexión',
+        'No se puede activar una emergencia sin comunicación con el servidor.'
+      );
+      return;
+    }
+
     if (!token) {
       Alert.alert('Sesión requerida', 'Inicia sesión nuevamente para activar una emergencia.');
       return;
@@ -92,6 +144,9 @@ export function HomeScreen({ navigation }: Props) {
     setActivating(true);
     try {
       const emergencia = await activarEmergencia(token, tipoSeleccionado);
+      if (id !== null) {
+        await saveEmergenciaActiva(emergencia);
+      }
       if (rol === 'DIRECTOR') {
         navigation.navigate('DirectorEmergencia', { emergenciaId: emergencia.id });
       } else {
@@ -135,6 +190,11 @@ export function HomeScreen({ navigation }: Props) {
             />
           ) : checkingEmergency ? (
             <Text style={styles.safetyNote}>Buscando una emergencia activa...</Text>
+          ) : !online ? (
+            <Text style={styles.safetyNote}>
+              No hay una emergencia guardada en este dispositivo. Conéctate para cargar los datos
+              del colegio.
+            </Text>
           ) : (
             <>
               <Text style={styles.sectionTitle}>Tipo de emergencia</Text>
@@ -170,6 +230,12 @@ export function HomeScreen({ navigation }: Props) {
                 Se te pedirá confirmar antes de enviar la alerta.
               </Text>
             </>
+          )}
+          {!online && emergenciaActiva && (
+            <Text style={styles.safetyNote}>
+              Mostrando la última emergencia sincronizada; la información podría estar
+              desactualizada.
+            </Text>
           )}
         </View>
       )}
