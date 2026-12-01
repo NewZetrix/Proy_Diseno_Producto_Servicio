@@ -1,17 +1,17 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
+  Vibration,
 } from 'react-native';
-import * as Speech from 'expo-speech';
 import { confirmarSalonASalvo } from '../services/emergencias';
-import { mensajeDeError } from '../services/api';
-import { obtenerInstruccionesProtocolo, PasoProtocolo } from '../services/protocolo';
+import { mensajeDeError, ApiError } from '../services/api';
+import { enqueueConfirmarSalon } from '../services/offlineQueue';
+import { useNetworkStatus } from '../hooks/useNetworkStatus';
 import { useSession } from '../context/SessionContext';
 import { colors, spacing, typography } from '../constants/theme';
 
@@ -20,8 +20,8 @@ type Props = {
   salonId: number;
   nombreSalon: string;
   estadoInicial?: 'PENDIENTE' | 'A_SALVO';
+  pendienteSyncInicial?: boolean;
   embedded?: boolean;
-  tipoEmergencia?: 'SISMO' | 'INCENDIO' | 'INTRUSO' | string;
 };
 
 export function DocenteEmergenciaScreen({
@@ -29,87 +29,72 @@ export function DocenteEmergenciaScreen({
   salonId,
   nombreSalon,
   estadoInicial = 'PENDIENTE',
+  pendienteSyncInicial = false,
   embedded = false,
-  tipoEmergencia = 'SISMO',
 }: Props) {
-  const { token } = useSession();
+  const { token, id } = useSession();
+  const { online } = useNetworkStatus();
   const [loading, setLoading] = useState(false);
-  const [estado, setEstado] = useState<'PENDIENTE' | 'A_SALVO'>(estadoInicial);
-  const [pasos, setPasos] = useState<PasoProtocolo[]>([]);
-  const [cargandoPasos, setCargandoPasos] = useState(true);
-  const [hablando, setHablando] = useState(false);
+  const [estado, setEstado] = useState<'PENDIENTE' | 'A_SALVO' | 'PENDIENTE_SYNC'>(
+    estadoInicial === 'A_SALVO'
+      ? 'A_SALVO'
+      : pendienteSyncInicial
+      ? 'PENDIENTE_SYNC'
+      : 'PENDIENTE'
+  );
   const requestInFlight = useRef(false);
   const confirmado = estado === 'A_SALVO';
-  const tipoNormalizado = (tipoEmergencia || 'SISMO').toUpperCase();
-
-  useEffect(() => {
-    let activo = true;
-
-    const cargarPasos = async () => {
-      setCargandoPasos(true);
-      const lista = await obtenerInstruccionesProtocolo(tipoNormalizado, token);
-      if (activo) {
-        setPasos(lista);
-        setCargandoPasos(false);
-      }
-    };
-
-    cargarPasos();
-
-    return () => {
-      activo = false;
-      Speech.stop();
-    };
-  }, [tipoNormalizado, token]);
-
-  const handleToggleVoz = () => {
-    if (hablando) {
-      Speech.stop();
-      setHablando(false);
-      return;
-    }
-
-    if (pasos.length === 0) return;
-
-    const textoPasos = pasos
-      .map((item, idx) => {
-        const numero = item.orden ?? item.paso ?? idx + 1;
-        return `Paso ${numero}: ${item.descripcion}`;
-      })
-      .join('. ');
-
-    setHablando(true);
-    Speech.speak(`Protocolo de ${tipoNormalizado}. ${textoPasos}`, {
-      language: 'es-PE',
-      rate: 0.95,
-      onDone: () => setHablando(false),
-      onStopped: () => setHablando(false),
-      onError: () => setHablando(false),
-    });
-  };
+  const pendienteSync = estado === 'PENDIENTE_SYNC';
 
   const handleConfirmar = async () => {
-    if (!token) {
+    if (!token || id === null) {
       Alert.alert('Error', 'No hay una sesión activa.');
       return;
     }
-
     if (requestInFlight.current || confirmado) {
       return;
     }
 
     requestInFlight.current = true;
     setLoading(true);
-    Speech.stop();
-    setHablando(false);
 
     try {
+      // Sin red: encolar y marcar UI local
+      if (!online) {
+        await enqueueConfirmarSalon(id, emergenciaId, salonId);
+        setEstado('PENDIENTE_SYNC');
+        try {
+          Vibration.vibrate(40);
+        } catch {
+          /* opcional */
+        }
+        return;
+      }
+
       const respuesta = await confirmarSalonASalvo(token, emergenciaId, salonId);
       if (respuesta.estado !== 'A_SALVO') {
         throw new Error('El servidor no confirmó el estado A SALVO.');
       }
       setEstado('A_SALVO');
+      try {
+        Vibration.vibrate(40);
+      } catch {
+        /* opcional */
+      }
     } catch (error) {
+      // Si falla por red a mitad de camino, también encolar
+      if (error instanceof ApiError && (error.status === 0 || error.status === 401)) {
+        try {
+          await enqueueConfirmarSalon(id, emergenciaId, salonId);
+          setEstado('PENDIENTE_SYNC');
+        } catch (queueError) {
+          Alert.alert(
+            'No se guardó la confirmación',
+            mensajeDeError(queueError)
+          );
+        }
+        return;
+      }
       Alert.alert('Error', mensajeDeError(error));
     } finally {
       requestInFlight.current = false;
@@ -118,72 +103,47 @@ export function DocenteEmergenciaScreen({
   };
 
   return (
-    <ScrollView
-      contentContainerStyle={[
-        styles.container,
-        embedded && styles.embeddedContainer,
-      ]}
-    >
-      <Text style={styles.badge}>EMERGENCIA ACTIVA · {tipoNormalizado}</Text>
-      <Text style={styles.salonText}>Salón: {nombreSalon}</Text>
-      <Text style={styles.instruction}>
-        Siga las rutas de evacuación. Una vez que todos sus alumnos estén en la zona segura, presione el botón.
+    <View style={[styles.container, embedded && styles.embeddedContainer]}>
+      {!embedded && <Text style={styles.badge}>EMERGENCIA ACTIVA</Text>}
+      <Text style={[styles.salonText, embedded && styles.salonTextEmbedded]}>
+        Salón: {nombreSalon}
       </Text>
-
-      <Pressable
-        onPress={handleToggleVoz}
-        accessibilityRole="button"
-        accessibilityLabel={
-          hablando ? 'Detener lectura en voz de instrucciones' : 'Escuchar instrucciones en voz alta'
-        }
-        accessibilityState={{ busy: hablando }}
-        style={({ pressed }) => [
-          styles.voiceButton,
-          hablando && styles.voiceButtonActive,
-          pressed && styles.voiceButtonPressed,
-        ]}
-      >
-        <Text style={styles.voiceButtonText}>
-          {hablando ? '⏹  DETENER LECTURA DE VOZ' : '🔊  ESCUCHAR INSTRUCCIONES'}
+      {!embedded && (
+        <Text style={styles.instruction}>
+          Siga las rutas de evacuación. Una vez que todos sus alumnos estén en la zona segura,
+          presione el botón.
         </Text>
-      </Pressable>
-
-      <View style={styles.protocolSection}>
-        <Text style={styles.protocolTitle}>Pasos del protocolo ({tipoNormalizado})</Text>
-        {cargandoPasos ? (
-          <ActivityIndicator color={colors.primary} style={styles.protocolLoader} />
-        ) : (
-          pasos.map((item, index) => {
-            const numeroPaso = item.orden ?? item.paso ?? index + 1;
-            return (
-              <View key={`${numeroPaso}-${index}`} style={styles.stepCard}>
-                <Text style={styles.stepNumber}>Paso {numeroPaso}</Text>
-                {item.titulo ? <Text style={styles.stepTitle}>{item.titulo}</Text> : null}
-                <Text style={styles.stepDescription}>{item.descripcion}</Text>
-              </View>
-            );
-          })
-        )}
-      </View>
+      )}
 
       <View style={styles.actionArea}>
         <Pressable
-          onPress={handleConfirmar}
-          disabled={confirmado || loading}
+          onPress={() => void handleConfirmar()}
+          disabled={confirmado || pendienteSync || loading}
           accessibilityRole="button"
-          accessibilityLabel={confirmado ? 'Salón a salvo, reporte enviado' : 'Marcar salón a salvo'}
-          accessibilityState={{ disabled: confirmado || loading, busy: loading }}
+          accessibilityLabel={
+            confirmado
+              ? 'Salón a salvo, reporte enviado'
+              : pendienteSync
+              ? 'Confirmación pendiente de sincronizar'
+              : 'Marcar salón a salvo'
+          }
+          accessibilityState={{ disabled: confirmado || pendienteSync || loading, busy: loading }}
           style={({ pressed }) => [
             styles.confirmButton,
             confirmado && styles.confirmButtonDone,
-            pressed && !confirmado && !loading && styles.confirmButtonPressed,
+            pendienteSync && styles.confirmButtonPending,
+            pressed && !confirmado && !pendienteSync && !loading && styles.confirmButtonPressed,
           ]}
         >
           {loading ? (
             <ActivityIndicator color="#FFFFFF" size="large" />
           ) : (
             <Text style={styles.confirmButtonText}>
-              {confirmado ? '✓  SALÓN A SALVO' : 'SALÓN A SALVO'}
+              {confirmado
+                ? '✓  SALÓN A SALVO'
+                : pendienteSync
+                ? '⏳  PENDIENTE DE SINCRONIZAR'
+                : 'SALÓN A SALVO'}
             </Text>
           )}
         </Pressable>
@@ -192,21 +152,26 @@ export function DocenteEmergenciaScreen({
             Reporte enviado. El salón quedó registrado como A SALVO.
           </Text>
         )}
+        {pendienteSync && (
+          <Text style={styles.pendingText}>
+            Sin conexión. Se enviará automáticamente al recuperar la red.
+          </Text>
+        )}
       </View>
-    </ScrollView>
+    </View>
   );
 }
 
 const styles = StyleSheet.create({
   container: {
-    flexGrow: 1,
+    flex: 1,
     padding: spacing.lg,
     justifyContent: 'center',
     alignItems: 'center',
     backgroundColor: '#FFF5F5',
   },
   embeddedContainer: {
-    flexGrow: 0,
+    flex: 0,
     padding: 0,
     backgroundColor: 'transparent',
   },
@@ -225,70 +190,14 @@ const styles = StyleSheet.create({
     color: colors.primary,
     marginBottom: spacing.sm,
   },
+  salonTextEmbedded: {
+    fontSize: typography.sizes.md,
+  },
   instruction: {
     fontSize: typography.sizes.md,
     textAlign: 'center',
     color: '#555',
     marginBottom: spacing.md,
-  },
-  voiceButton: {
-    width: '100%',
-    minHeight: 54,
-    justifyContent: 'center',
-    alignItems: 'center',
-    paddingHorizontal: spacing.md,
-    borderRadius: 10,
-    backgroundColor: colors.primary,
-    marginBottom: spacing.md,
-  },
-  voiceButtonActive: {
-    backgroundColor: '#B45309',
-  },
-  voiceButtonPressed: {
-    opacity: 0.85,
-  },
-  voiceButtonText: {
-    color: '#FFFFFF',
-    fontSize: typography.sizes.md,
-    fontWeight: typography.weights.bold,
-    textAlign: 'center',
-  },
-  protocolSection: {
-    width: '100%',
-    marginBottom: spacing.lg,
-  },
-  protocolTitle: {
-    fontSize: typography.sizes.md,
-    fontWeight: typography.weights.bold,
-    color: colors.primary,
-    marginBottom: spacing.sm,
-  },
-  protocolLoader: {
-    marginVertical: spacing.md,
-  },
-  stepCard: {
-    backgroundColor: '#FFFFFF',
-    borderRadius: 8,
-    padding: spacing.md,
-    marginBottom: spacing.sm,
-    borderLeftWidth: 4,
-    borderLeftColor: colors.primary,
-  },
-  stepNumber: {
-    fontSize: typography.sizes.sm,
-    fontWeight: typography.weights.bold,
-    color: colors.primary,
-    marginBottom: 2,
-  },
-  stepTitle: {
-    fontSize: typography.sizes.md,
-    fontWeight: typography.weights.bold,
-    color: '#1F2937',
-    marginBottom: 2,
-  },
-  stepDescription: {
-    fontSize: typography.sizes.md,
-    color: '#374151',
   },
   actionArea: {
     width: '100%',
@@ -305,6 +214,9 @@ const styles = StyleSheet.create({
   confirmButtonDone: {
     backgroundColor: colors.success,
   },
+  confirmButtonPending: {
+    backgroundColor: '#B45309',
+  },
   confirmButtonPressed: {
     opacity: 0.82,
   },
@@ -320,5 +232,12 @@ const styles = StyleSheet.create({
     color: colors.success,
     fontWeight: typography.weights.bold,
     fontSize: typography.sizes.md,
+  },
+  pendingText: {
+    marginTop: spacing.md,
+    textAlign: 'center',
+    color: '#B45309',
+    fontWeight: typography.weights.bold,
+    fontSize: typography.sizes.sm,
   },
 });

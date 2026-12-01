@@ -18,14 +18,21 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "softwareKeyboardLayoutMode": "resize"
     },
     "web": {
       "favicon": "./assets/favicon.png"
     },
     "plugins": [
       "expo-secure-store",
-      "expo-status-bar"
-    ]
-  }
-}
+      "expo-status-bar",
+  [
+    "expo-local-authentication",
+    {
+      "faceIDPermission": "SafeSchool usa Face ID para reabrir tu sesión de forma rápida y segura."
+    }
+  ]
+  ]
+
+  }}
