@@ -26,7 +26,13 @@
     },
     "plugins": [
       "expo-secure-store",
-      "expo-status-bar"
-    ]
-  }
-}
+      "expo-status-bar",
+  [
+    "expo-local-authentication",
+    {
+      "faceIDPermission": "SafeSchool usa Face ID para reabrir tu sesión de forma rápida y segura."
+    }
+  ]
+  ]
+
+  }}

@@ -7,6 +7,11 @@ import React, {
   useState,
 } from 'react';
 import * as SecureStore from 'expo-secure-store';
+import {
+  getBiometricCapability,
+  isBiometricEnabled,
+  setBiometricEnabled as persistBiometricEnabled,
+} from '../services/biometricAuth';
 
 export type Rol = 'DIRECTOR' | 'DOCENTE' | 'PADRE' | null;
 
@@ -20,8 +25,15 @@ export type Session = {
 type SessionContextValue = Session & {
   setSession: (session: Session) => Promise<void>;
   clearSession: () => Promise<void>;
+  unlockSession: () => void;
   isAuthenticated: boolean;
   isLoading: boolean;
+  isLocked: boolean;
+  biometricEnabled: boolean;
+  biometricAvailable: boolean;
+  biometricLabel: string;
+  enableBiometric: () => Promise<void>;
+  disableBiometric: () => Promise<void>;
 };
 
 const STORAGE_KEY = 'safeschool_session';
@@ -38,16 +50,33 @@ const SessionContext = createContext<SessionContextValue | undefined>(undefined)
 export function SessionProvider({ children }: { children: React.ReactNode }) {
   const [session, setSessionState] = useState<Session>(initialSession);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLocked, setIsLocked] = useState(false);
+  const [biometricEnabled, setBiometricEnabledState] = useState(false);
+  const [biometricAvailable, setBiometricAvailable] = useState(false);
+  const [biometricLabel, setBiometricLabel] = useState('biometría');
 
   useEffect(() => {
     (async () => {
       try {
-        const raw = await SecureStore.getItemAsync(STORAGE_KEY);
+        const [raw, bioEnabled, capability] = await Promise.all([
+          SecureStore.getItemAsync(STORAGE_KEY),
+          isBiometricEnabled(),
+          getBiometricCapability(),
+        ]);
+
+        setBiometricEnabledState(bioEnabled);
+        setBiometricAvailable(capability.available);
+        setBiometricLabel(capability.label);
+
         if (raw) {
-          setSessionState(JSON.parse(raw) as Session);
+          const parsed = JSON.parse(raw) as Session;
+          setSessionState(parsed);
+          if (bioEnabled && capability.available && parsed.token) {
+            setIsLocked(true);
+          }
         }
       } catch {
-        // si falla la lectura, se queda sin sesión
+        // sin sesión
       } finally {
         setIsLoading(false);
       }
@@ -56,12 +85,28 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
   const setSession = useCallback(async (next: Session) => {
     setSessionState(next);
+    setIsLocked(false);
     await SecureStore.setItemAsync(STORAGE_KEY, JSON.stringify(next));
   }, []);
 
   const clearSession = useCallback(async () => {
     setSessionState(initialSession);
+    setIsLocked(false);
     await SecureStore.deleteItemAsync(STORAGE_KEY);
+  }, []);
+
+  const unlockSession = useCallback(() => {
+    setIsLocked(false);
+  }, []);
+
+  const enableBiometric = useCallback(async () => {
+    await persistBiometricEnabled(true);
+    setBiometricEnabledState(true);
+  }, []);
+
+  const disableBiometric = useCallback(async () => {
+    await persistBiometricEnabled(false);
+    setBiometricEnabledState(false);
   }, []);
 
   const value = useMemo<SessionContextValue>(
@@ -69,10 +114,29 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
       ...session,
       setSession,
       clearSession,
-      isAuthenticated: Boolean(session.token),
+      unlockSession,
+      isAuthenticated: Boolean(session.token) && !isLocked,
       isLoading,
+      isLocked,
+      biometricEnabled,
+      biometricAvailable,
+      biometricLabel,
+      enableBiometric,
+      disableBiometric,
     }),
-    [session, setSession, clearSession, isLoading]
+    [
+      session,
+      setSession,
+      clearSession,
+      unlockSession,
+      isLoading,
+      isLocked,
+      biometricEnabled,
+      biometricAvailable,
+      biometricLabel,
+      enableBiometric,
+      disableBiometric,
+    ]
   );
 
   return (

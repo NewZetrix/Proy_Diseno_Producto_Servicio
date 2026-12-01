@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Alert,
   KeyboardAvoidingView,
@@ -14,14 +14,61 @@ import { login } from '../services/auth';
 import { authenticateOffline, saveOfflineLogin } from '../services/offlineAuth';
 import { ApiError } from '../services/api';
 import { useNetworkStatus } from '../hooks/useNetworkStatus';
+import {
+  authenticateWithBiometrics,
+  getBiometricCapability,
+} from '../services/biometricAuth';
 
 export function LoginScreen() {
-  const { setSession } = useSession();
+  const {
+    setSession,
+    enableBiometric,
+    biometricAvailable,
+    biometricLabel,
+    biometricEnabled,
+  } = useSession();
   const { online } = useNetworkStatus();
   const [correo, setCorreo] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [bioLabel, setBioLabel] = useState(biometricLabel);
+
+  useEffect(() => {
+    void getBiometricCapability().then((c) => {
+      if (c.label) setBioLabel(c.label);
+    });
+  }, []);
+
+  async function offerBiometricEnable() {
+    const capability = await getBiometricCapability();
+    if (!capability.available) return;
+
+    Alert.alert(
+      'Acceso rápido',
+      `¿Quieres usar ${capability.label} para reabrir SafeSchool más rápido la próxima vez? El primer acceso siempre será con correo y contraseña.`,
+      [
+        { text: 'Ahora no', style: 'cancel' },
+        {
+          text: 'Activar',
+          onPress: () => {
+            void (async () => {
+              const ok = await authenticateWithBiometrics(
+                `Confirma ${capability.label} para activar el acceso rápido`
+              );
+              if (ok) {
+                await enableBiometric();
+                Alert.alert(
+                  'Listo',
+                  `Acceso con ${capability.label} activado. La próxima vez podrás desbloquear la sesión guardada sin escribir la contraseña.`
+                );
+              }
+            })();
+          },
+        },
+      ]
+    );
+  }
 
   async function onSubmit() {
     if (!correo.trim() || !password) {
@@ -66,6 +113,12 @@ export function LoginScreen() {
           );
         });
       }, 0);
+
+      if (biometricAvailable && !biometricEnabled) {
+        setTimeout(() => {
+          void offerBiometricEnable();
+        }, 400);
+      }
     } catch (e) {
       if (online && e instanceof ApiError && e.status === 0) {
         try {
@@ -128,6 +181,12 @@ export function LoginScreen() {
         loading={loading}
         style={styles.button}
       />
+
+      {biometricAvailable && (
+        <Text style={styles.bioHint}>
+          Tras el primer login podrás activar acceso rápido con {bioLabel}.
+        </Text>
+      )}
     </KeyboardAvoidingView>
   );
 }
@@ -179,5 +238,11 @@ const styles = StyleSheet.create({
   },
   button: {
     marginTop: spacing.sm,
+  },
+  bioHint: {
+    marginTop: spacing.md,
+    fontSize: typography.caption,
+    color: colors.textMuted,
+    textAlign: 'center',
   },
 });
